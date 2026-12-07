@@ -5,11 +5,13 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-import ollama
+import anthropic
 from langsmith import traceable
 
 MAX_ITERATIONS = 10
-MODEL = "qwen3:1.7b"
+MODEL = "claude-opus-5-5"
+
+client = anthropic.Anthropic()
 
 
 # --- Tools (LangChain @tool decorator) ---
@@ -84,12 +86,20 @@ Thought:"""
 
 
 
-# CHANGE 4: Drop tools= from ollama.chat(). The LLM has no idea it's an agent —
+# CHANGE 4: Drop tools= from client.messages.create(). The LLM has no idea it's an agent —
 # all agency comes from the prompt above and our regex parsing below.
 
-@traceable(name="Ollama Chat", run_type="llm")
-def ollama_chat_traced(model, messages, options):
-    return ollama.chat(model=model, messages=messages, options=options)
+@traceable(name="Anthropic Chat", run_type="llm")
+def anthropic_chat_traced(model, messages, stop_sequences):
+    return client.beta.messages.create(
+        model=model,
+        max_tokens=16000,
+        messages=messages,
+        stop_sequences=stop_sequences,
+        # If the model declines a request, let the API retry it on a fallback model
+        betas=["server-side-fallback-2026-07-01"],
+        fallbacks="default",
+    )
 
 
 
@@ -98,7 +108,7 @@ def ollama_chat_traced(model, messages, options):
 # --- Agent Loop ---
 
 
-@traceable(name="Ollama Agent Loop")
+@traceable(name="Anthropic Agent Loop")
 def run_agent(question: str):
     print(f"Question: {question}")
     print("=" * 60)
@@ -114,12 +124,19 @@ def run_agent(question: str):
 
         # Stop token prevents the LLM from generating its own Observation —
         # we inject the real tool result instead.
-        response = ollama_chat_traced(
+        # (Claude Opus 5.5 does not accept a temperature setting.)
+        response = anthropic_chat_traced(
             model=MODEL,
             messages=[{"role": "user", "content": full_prompt}],
-            options={"stop": ["\nObservation"], "temperature": 0},
+            stop_sequences=["\nObservation"],
         )
-        output = response.message.content
+
+        if response.stop_reason in ("refusal", "max_tokens"):
+            print(f"ERROR: Model stopped early ({response.stop_reason})")
+            return None
+
+        # response.content is a list of blocks; keep only the text ones
+        output = "".join(b.text for b in response.content if b.type == "text")
         print(f"LLM Output:\n{output}")
 
         print(f"  [Parsing] Looking for Final Answer in LLM output...")

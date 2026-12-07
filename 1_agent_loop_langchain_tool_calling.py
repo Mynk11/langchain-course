@@ -8,7 +8,7 @@ from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
 from langsmith import traceable
 
 MAX_ITERATIONS = 10
-MODEL = "qwen3:1.7b"
+MODEL = "claude-opus-5-5"
 
 
 # --- Tools (LangChain @tool decorator) ---
@@ -40,8 +40,9 @@ def run_agent(question: str):
     tools = [get_product_price, apply_discount]
     tools_dict = {t.name: t for t in tools}
 
-    llm = init_chat_model(f"ollama:{MODEL}", temperature=0)
-    llm_with_tools = llm.bind_tools(tools)
+    llm = init_chat_model(f"anthropic:{MODEL}")
+    # At most one tool call per response, so the loop runs one tool per iteration
+    llm_with_tools = llm.bind_tools(tools, parallel_tool_calls=False)
 
     print(f"Question: {question}")
     print("=" * 60)
@@ -74,10 +75,11 @@ def run_agent(question: str):
 
         tool_calls = ai_message.tool_calls
 
-        # If no tool calls, this is the final answer
+        # If no tool calls, this is the final answer.
+        # Claude returns a list of content blocks; .text joins the text ones.
         if not tool_calls:
-            print(f"\nFinal Answer: {ai_message.content}")
-            return ai_message.content
+            print(f"\nFinal Answer: {ai_message.text}")
+            return ai_message.text
 
         # Process only the FIRST tool call — force one tool per iteration
         tool_call = tool_calls[0]

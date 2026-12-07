@@ -2,11 +2,13 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-import ollama
+import anthropic
 from langsmith import traceable
 
 MAX_ITERATIONS = 10
-MODEL = "qwen3:1.7b"
+MODEL = "claude-opus-5-5"
+
+client = anthropic.Anthropic()
 
 
 # --- Tools (LangChain @tool decorator) ---
@@ -34,71 +36,64 @@ def apply_discount(price: float, discount_tier: str) -> float:
 # from the function's type hints and docstring.
 tools_for_llm = [
     {
-        "type": "function",
-        "function": {
-            "name": "get_product_price",
-            "description": "Look up the price of a product in the catalog.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "product": {
-                        "type": "string",
-                        "description": "The product name, e.g. 'laptop', 'headphones', 'keyboard'",
-                    },
+        "name": "get_product_price",
+        "description": "Look up the price of a product in the catalog.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "product": {
+                    "type": "string",
+                    "description": "The product name, e.g. 'laptop', 'headphones', 'keyboard'",
                 },
-                "required": ["product"],
             },
+            "required": ["product"],
         },
     },
     {
-        "type": "function",
-        "function": {
-            "name": "apply_discount",
-            "description": "Apply a discount tier to a price and return the final price. Available tiers: bronze, silver, gold.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "price": {"type": "number", "description": "The original price"},
-                    "discount_tier": {
-                        "type": "string",
-                        "description": "The discount tier: 'bronze', 'silver', or 'gold'",
-                    },
+        "name": "apply_discount",
+        "description": "Apply a discount tier to a price and return the final price. Available tiers: bronze, silver, gold.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "price": {"type": "number", "description": "The original price"},
+                "discount_tier": {
+                    "type": "string",
+                    "description": "The discount tier: 'bronze', 'silver', or 'gold'",
                 },
-                "required": ["price", "discount_tier"],
             },
+            "required": ["price", "discount_tier"],
         },
     },
 ]
 
 
-# NOTE: Ollama can also auto-generate these schemas if you pass the functions
-# directly as tools (similar to LangChain's @tool decorator):
-#   tools_for_llm = [get_product_price, apply_discount]
-# However, this requires your docstrings to follow the Google docstring format
-# so Ollama can parse parameter descriptions from the Args section. For example:
-#   def get_product_price(product: str) -> float:
-#       """Look up the price of a product in the catalog.
-#
-#       Args:
-#           product: The product name, e.g. 'laptop', 'headphones', 'keyboard'.
-#
-#       Returns:
-#           The price of the product, or 0 if not found.
-#       """
+# NOTE: The Anthropic SDK can also generate these schemas for you with the
+# @beta_tool decorator and client.beta.messages.tool_runner().
 # We keep the manual JSON version here so you can see what @tool hides from you.
 
-# --- Helper: traced Ollama call ---
+# --- Helper: traced Anthropic call ---
 # Difference 3: Without LangChain, we must manually trace LLM calls for LangSmith.
 
 
-@traceable(name="Ollama Chat", run_type="llm")
-def ollama_chat_traced(messages):
-    return ollama.chat(model=MODEL, tools=tools_for_llm, messages=messages)
+@traceable(name="Anthropic Chat", run_type="llm")
+def anthropic_chat_traced(system, messages):
+    return client.beta.messages.create(
+        model=MODEL,
+        max_tokens=16000,
+        system=system,
+        tools=tools_for_llm,
+        # At most one tool call per response, so the loop runs one tool per iteration
+        tool_choice={"type": "auto", "disable_parallel_tool_use": True},
+        # If the model declines a request, let the API retry it on a fallback model
+        betas=["server-side-fallback-2026-07-01"],
+        fallbacks="default",
+        messages=messages,
+    )
 
 # --- Agent Loop ---
 
 
-@traceable(name="Ollama Agent Loop")
+@traceable(name="Anthropic Agent Loop")
 def run_agent(question: str):
     tools_dict = {
         "get_product_price": get_product_price,
@@ -110,47 +105,45 @@ def run_agent(question: str):
     print(f"Question: {question}")
     print("=" * 60)
 
-    messages = [
-        {
-            "role": "system",
-            "content": (
-                "You are a helpful shopping assistant. "
-                "You have access to a product catalog tool "
-                "and a discount tool.\n\n"
-                "STRICT RULES — you must follow these exactly:\n"
-                "1. NEVER guess or assume any product price. "
-                "You MUST call get_product_price first to get the real price.\n"
-                "2. Only call apply_discount AFTER you have received "
-                "a price from get_product_price. Pass the exact price "
-                "returned by get_product_price — do NOT pass a made-up number.\n"
-                "3. NEVER calculate discounts yourself using math. "
-                "Always use the apply_discount tool.\n"
-                "4. If the user does not specify a discount tier, "
-                "ask them which tier to use — do NOT assume one."
-            ),
-        },
-        {"role": "user", "content": question},
-    ]
+    system_prompt = (
+        "You are a helpful shopping assistant. "
+        "You have access to a product catalog tool "
+        "and a discount tool.\n\n"
+        "STRICT RULES — you must follow these exactly:\n"
+        "1. NEVER guess or assume any product price. "
+        "You MUST call get_product_price first to get the real price.\n"
+        "2. Only call apply_discount AFTER you have received "
+        "a price from get_product_price. Pass the exact price "
+        "returned by get_product_price — do NOT pass a made-up number.\n"
+        "3. NEVER calculate discounts yourself using math. "
+        "Always use the apply_discount tool.\n"
+        "4. If the user does not specify a discount tier, "
+        "ask them which tier to use — do NOT assume one."
+    )
+    messages = [{"role": "user", "content": question}]
 
     for iteration in range(1, MAX_ITERATIONS + 1):
         print(f"\n--- Iteration {iteration} ---")
 
-        # Difference 5: ollama.chat() directly instead of llm_with_tools.invoke()
-        response = ollama_chat_traced(messages=messages)
-        ai_message = response.message
+        # Difference 5: client.messages.create() directly instead of llm_with_tools.invoke()
+        response = anthropic_chat_traced(system=system_prompt, messages=messages)
 
-        tool_calls = ai_message.tool_calls
+        if response.stop_reason in ("refusal", "max_tokens"):
+            print(f"ERROR: Model stopped early ({response.stop_reason})")
+            return None
+
+        # response.content is a list of blocks: thinking, text, tool_use, ...
+        tool_call = next((b for b in response.content if b.type == "tool_use"), None)
 
         # If no tool calls, this is the final answer
-        if not tool_calls:
-            print(f"\nFinal Answer: {ai_message.content}")
-            return ai_message.content
+        if tool_call is None:
+            answer = "".join(b.text for b in response.content if b.type == "text")
+            print(f"\nFinal Answer: {answer}")
+            return answer
 
-        # Process only the FIRST tool call — force one tool per iteration
-        tool_call = tool_calls[0]
-        # Difference 6: Attribute access (.function.name) instead of dict access (.get("name"))
-        tool_name = tool_call.function.name
-        tool_args = tool_call.function.arguments
+        # Difference 6: Attribute access (.name / .input) instead of dict access (.get("name"))
+        tool_name = tool_call.name
+        tool_args = tool_call.input
 
         print(f"  [Tool Selected] {tool_name} with args: {tool_args}")
 
@@ -164,11 +157,19 @@ def run_agent(question: str):
 
         print(f"  [Tool Result] {observation}")
 
-        messages.append(ai_message)
+        # Send the whole assistant turn back unchanged, then the tool result.
+        # Anthropic expects tool results in a "user" message, matched by tool_use_id.
+        messages.append({"role": "assistant", "content": response.content})
         messages.append(
             {
-                "role": "tool",
-                "content": str(observation),
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": tool_call.id,
+                        "content": str(observation),
+                    }
+                ],
             }
         )
 
